@@ -1,0 +1,955 @@
+name: Build BANECRAFT Portable EXE
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  build-windows-portable:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Pillow for Icon Generation
+        run: python -m pip install --upgrade pillow
+
+      - name: Prepare BANECRAFT Video Editor Project & Icons
+        shell: python
+        run: |
+          import os, re, json
+          from PIL import Image, ImageDraw
+
+          os.makedirs('src', exist_ok=True)
+          os.makedirs('assets', exist_ok=True)
+
+          # Step A: Build Multi-Size Windows .ICO & Header PNG from uploaded logo
+          img_files = [f for f in os.listdir('.') if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp'))]
+          exact_logo = next((f for f in img_files if f.lower() == 'banecraft pure logo.png'), None)
+          chosen_logo = exact_logo or (next(iter(img_files)) if img_files else None)
+
+          if chosen_logo:
+              raw_logo = Image.open(chosen_logo).convert('RGBA')
+              bbox = raw_logo.getbbox()
+              cropped = raw_logo.crop(bbox) if bbox else raw_logo
+              w, h = cropped.size
+              side = max(w, h)
+              pad = int(side * 0.015)
+              canvas_side = side + pad * 2
+              sq = Image.new('RGBA', (canvas_side, canvas_side), (0, 0, 0, 0))
+              sq.paste(cropped, ((canvas_side - w) // 2, (canvas_side - h) // 2), cropped)
+          else:
+              sq = Image.new('RGBA', (512, 512), (17, 19, 24, 255))
+              drw = ImageDraw.Draw(sq)
+              drw.polygon([(185, 135), (380, 256), (185, 377)], fill=(245, 158, 11, 255))
+
+          sq.resize((512, 512), Image.Resampling.LANCZOS).save('assets/icon.png', format='PNG')
+          sq.resize((128, 128), Image.Resampling.LANCZOS).save('assets/logo-header.png', format='PNG')
+          sq.resize((256, 256), Image.Resampling.LANCZOS).save(
+              'assets/icon.ico',
+              format='ICO',
+              sizes=[(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (16, 16)]
+          )
+
+          # Step B: Write package.json
+          pkg = {
+              "name": "banecraft-video-editor",
+              "version": "3.3.0",
+              "description": "BANECRAFT Video Editor — Direct FFmpeg GPU Hardware Acceleration Studio",
+              "main": "main.js",
+              "author": "BANECRAFT / Big Ben Studio",
+              "license": "MIT",
+              "scripts": {
+                  "start": "electron .",
+                  "dist:portable": "electron-builder --win portable --x64"
+              },
+              "dependencies": {
+                  "ffmpeg-static": "^5.2.0"
+              },
+              "devDependencies": {
+                  "electron": "^33.2.0",
+                  "electron-builder": "^25.1.8"
+              },
+              "build": {
+                  "appId": "com.banecraft.videoeditor",
+                  "productName": "BANECRAFT Video Editor",
+                  "asar": True,
+                  "asarUnpack": ["**/node_modules/ffmpeg-static/**"],
+                  "files": ["main.js", "preload.js", "assets/**/*", "src/**/*", "package.json"],
+                  "win": {
+                      "icon": "assets/icon.ico",
+                      "target": [{"target": "portable", "arch": ["x64"]}]
+                  },
+                  "portable": {
+                      "artifactName": "BANECRAFT Video Editor.exe"
+                  }
+              }
+          }
+          with open('package.json', 'w', encoding='utf-8') as f:
+              json.dump(pkg, f, indent=2, ensure_ascii=False)
+
+          # Step C: Write main.js & preload.js
+          main_js = r'''
+          const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
+          const path = require('path');
+          const fs = require('fs');
+          const os = require('os');
+          const { spawn, execFileSync } = require('child_process');
+
+          if (process.env.PORTABLE_EXECUTABLE_DIR) {
+            const portableDataDir = path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'BANECRAFT-UserData');
+            try {
+              fs.mkdirSync(portableDataDir, { recursive: true });
+              app.setPath('userData', portableDataDir);
+            } catch (_) {}
+          }
+
+          if (process.platform === 'win32') {
+            app.setAppUserModelId('com.banecraft.videoeditor');
+          }
+
+          app.commandLine.appendSwitch('ignore-gpu-blocklist');
+          app.commandLine.appendSwitch('enable-gpu-rasterization');
+          app.commandLine.appendSwitch('enable-zero-copy');
+          app.commandLine.appendSwitch('enable-unsafe-webgpu');
+
+          function resolveFfmpegBinary() {
+            try {
+              let staticPath = require('ffmpeg-static');
+              if (staticPath) {
+                staticPath = staticPath.replace('app.asar', 'app.asar.unpacked');
+                if (fs.existsSync(staticPath)) return staticPath;
+              }
+            } catch (_) {}
+
+            const localCandidates = [
+              process.env.PORTABLE_EXECUTABLE_DIR ? path.join(process.env.PORTABLE_EXECUTABLE_DIR, 'ffmpeg.exe') : '',
+              path.join(path.dirname(process.execPath), 'ffmpeg.exe'),
+              path.join(process.resourcesPath || '', 'ffmpeg.exe'),
+              path.join(__dirname, 'ffmpeg.exe')
+            ].filter(Boolean);
+
+            for (const cand of localCandidates) {
+              if (fs.existsSync(cand)) return cand;
+            }
+            return process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+          }
+
+          const FFMPEG_PATH = resolveFfmpegBinary();
+          let cachedHwEncoders = null;
+
+          function probeHardwareEncoders() {
+            if (cachedHwEncoders) return cachedHwEncoders;
+            const result = {
+              ffmpegPath: FFMPEG_PATH,
+              isPortable: Boolean(process.env.PORTABLE_EXECUTABLE_DIR),
+              userDataPath: app.getPath('userData'),
+              available: false,
+              h264_nvenc: false,
+              hevc_nvenc: false,
+              h264_amf: false,
+              hevc_amf: false,
+              h264_qsv: false,
+              hevc_qsv: false,
+              h264_mf: false,
+              libx264: true
+            };
+
+            try {
+              const out = execFileSync(FFMPEG_PATH, ['-hide_banner', '-encoders'], {
+                encoding: 'utf8',
+                timeout: 6000,
+                windowsHide: true
+              });
+              result.available = true;
+              result.h264_nvenc = /\bh264_nvenc\b/.test(out);
+              result.hevc_nvenc = /\bhevc_nvenc\b/.test(out);
+              result.h264_amf = /\bh264_amf\b/.test(out);
+              result.hevc_amf = /\bhevc_amf\b/.test(out);
+              result.h264_qsv = /\bh264_qsv\b/.test(out);
+              result.hevc_qsv = /\bhevc_qsv\b/.test(out);
+              result.h264_mf = /\bh264_mf\b/.test(out);
+            } catch (err) {
+              result.error = err && err.message ? err.message : String(err);
+            }
+
+            const testEncoder = (encName) => {
+              try {
+                execFileSync(
+                  FFMPEG_PATH,
+                  ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=256x256:d=0.1:r=10', '-frames:v', '1', '-c:v', encName, '-f', 'null', '-'],
+                  { stdio: 'pipe', timeout: 5000, windowsHide: true }
+                );
+                return true;
+              } catch (_) {
+                return false;
+              }
+            };
+
+            if (result.available) {
+              if (result.h264_nvenc) result.nvencWorking = testEncoder('h264_nvenc');
+              if (result.h264_amf) result.amfWorking = testEncoder('h264_amf');
+              if (result.h264_qsv) result.qsvWorking = testEncoder('h264_qsv');
+            }
+
+            cachedHwEncoders = result;
+            return result;
+          }
+
+          function buildGpuEncoderArgs(requestedGpu, width, height, fps, bitrateBps, detected) {
+            const br = Math.max(1000000, Number(bitrateBps) || 8000000);
+            const maxRate = Math.round(br * 1.35);
+            const bufSize = Math.round(br * 2.0);
+            const gop = Math.max(12, Math.round((Number(fps) || 30) * 2));
+
+            let chosen = requestedGpu || 'auto';
+            if (chosen === 'auto') {
+              if (detected.nvencWorking) chosen = 'nvenc';
+              else if (detected.amfWorking) chosen = 'amf';
+              else if (detected.qsvWorking) chosen = 'qsv';
+              else if (detected.h264_mf && process.platform === 'win32') chosen = 'mf';
+              else chosen = 'cpu';
+            }
+
+            switch (chosen) {
+              case 'nvenc':
+                return {
+                  label: 'NVIDIA NVENC (h264_nvenc)',
+                  args: ['-c:v', 'h264_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-b:v', String(br), '-maxrate', String(maxRate), '-bufsize', String(bufSize), '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', String(gop)]
+                };
+              case 'nvenc-hevc':
+                return {
+                  label: 'NVIDIA NVENC HEVC (hevc_nvenc)',
+                  args: ['-c:v', 'hevc_nvenc', '-preset', 'p4', '-tune', 'hq', '-rc', 'vbr', '-b:v', String(br), '-maxrate', String(maxRate), '-bufsize', String(bufSize), '-pix_fmt', 'yuv420p', '-tag:v', 'hvc1', '-g', String(gop)]
+                };
+              case 'amf':
+                return {
+                  label: 'AMD AMF (h264_amf)',
+                  args: ['-c:v', 'h264_amf', '-usage', 'transcoding', '-quality', 'quality', '-rc', 'vbr_peak', '-b:v', String(br), '-maxrate', String(maxRate), '-bufsize', String(bufSize), '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', String(gop)]
+                };
+              case 'qsv':
+                return {
+                  label: 'Intel QuickSync (h264_qsv)',
+                  args: ['-c:v', 'h264_qsv', '-preset', 'faster', '-global_quality', '21', '-b:v', String(br), '-maxrate', String(maxRate), '-bufsize', String(bufSize), '-pix_fmt', 'nv12', '-profile:v', 'high', '-g', String(gop)]
+                };
+              case 'mf':
+                return {
+                  label: 'Windows MediaFoundation HW (h264_mf)',
+                  args: ['-c:v', 'h264_mf', '-hw_encoding', 'true', '-b:v', String(br), '-pix_fmt', 'yuv420p', '-g', String(gop)]
+                };
+              case 'cpu':
+              default:
+                return {
+                  label: 'CPU Multi-Thread (libx264 veryfast)',
+                  args: ['-c:v', 'libx264', '-preset', 'veryfast', '-b:v', String(br), '-maxrate', String(maxRate), '-bufsize', String(bufSize), '-pix_fmt', 'yuv420p', '-profile:v', 'high', '-g', String(gop)]
+                };
+            }
+          }
+
+          let mainWindow = null;
+          const activeSessions = new Map();
+
+          function createMainWindow() {
+            const iconFile = path.join(__dirname, 'assets', 'icon.ico');
+            mainWindow = new BrowserWindow({
+              width: 1420,
+              height: 920,
+              minWidth: 980,
+              minHeight: 680,
+              backgroundColor: '#0d0f13',
+              autoHideMenuBar: true,
+              icon: fs.existsSync(iconFile) ? iconFile : undefined,
+              title: 'BANECRAFT Video Editor',
+              webPreferences: {
+                preload: path.join(__dirname, 'preload.js'),
+                contextIsolation: true,
+                nodeIntegration: false,
+                backgroundThrottling: false
+              }
+            });
+
+            mainWindow.loadFile(path.join(__dirname, 'src', 'index.html'));
+          }
+
+          app.whenReady().then(() => {
+            createMainWindow();
+            app.on('activate', () => {
+              if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+            });
+          });
+
+          app.on('window-all-closed', () => {
+            for (const [, sess] of activeSessions) {
+              try { sess.proc.kill('SIGKILL'); } catch (_) {}
+              try { if (sess.tempDir) fs.rmSync(sess.tempDir, { recursive: true, force: true }); } catch (_) {}
+            }
+            activeSessions.clear();
+            if (process.platform !== 'darwin') app.quit();
+          });
+
+          ipcMain.handle('ffmpeg:detect-gpu', async () => probeHardwareEncoders());
+
+          ipcMain.handle('dialog:save-file', async (_event, { defaultName, ext }) => {
+            const cleanExt = (ext || 'mp4').replace(/^\./, '');
+            const filterName = cleanExt === 'mp4' ? 'MP4 Video (*.mp4)' : `${cleanExt.toUpperCase()} Audio (*.${cleanExt})`;
+            const baseDir = process.env.PORTABLE_EXECUTABLE_DIR || app.getPath('videos');
+            const fullDefaultPath = path.join(baseDir, defaultName || `output.${cleanExt}`);
+
+            const res = await dialog.showSaveDialog(mainWindow, {
+              title: 'เลือกตำแหน่งบันทึกไฟล์ขาออก — BANECRAFT Video Editor',
+              defaultPath: fullDefaultPath,
+              filters: [{ name: filterName, extensions: [cleanExt] }]
+            });
+            return res.canceled ? null : res.filePath;
+          });
+
+          ipcMain.handle('shell:show-item', async (_event, filePath) => {
+            if (filePath && fs.existsSync(filePath)) {
+              shell.showItemInFolder(filePath);
+              return true;
+            }
+            return false;
+          });
+
+          ipcMain.handle('ffmpeg:start-video', async (_event, opts) => {
+            const {
+              width, height, fps, bitrate, durationSec, gpuEncoder,
+              isStaticLoop, staticFramePng, audioWavBuffer, outputPath
+            } = opts;
+
+            const detected = probeHardwareEncoders();
+            if (!detected.available) {
+              throw new Error(`ไม่พบไฟล์ FFmpeg ที่ตำแหน่ง: ${FFMPEG_PATH}`);
+            }
+
+            const sessionId = 'vid_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
+            const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banecraft-ve-'));
+            const tempWavPath = path.join(tempDir, 'mastered_audio.wav');
+            fs.writeFileSync(tempWavPath, Buffer.from(audioWavBuffer));
+
+            const encSpec = buildGpuEncoderArgs(gpuEncoder, width, height, fps, bitrate, detected);
+            const ffmpegArgs = ['-y', '-hide_banner'];
+
+            if (isStaticLoop && staticFramePng) {
+              const tempPngPath = path.join(tempDir, 'static_cover.png');
+              fs.writeFileSync(tempPngPath, Buffer.from(staticFramePng));
+              ffmpegArgs.push(
+                '-loop', '1', '-framerate', String(fps), '-i', tempPngPath, '-i', tempWavPath,
+                ...encSpec.args, '-c:a', 'aac', '-b:a', '256k', '-ar', '48000',
+                '-t', Number(durationSec).toFixed(3), '-shortest', '-movflags', '+faststart', outputPath
+              );
+            } else {
+              ffmpegArgs.push(
+                '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${width}x${height}`, '-r', String(fps),
+                '-thread_queue_size', '1024', '-i', 'pipe:0', '-i', tempWavPath,
+                ...encSpec.args, '-c:a', 'aac', '-b:a', '256k', '-ar', '48000',
+                '-shortest', '-movflags', '+faststart', outputPath
+              );
+            }
+
+            const proc = spawn(FFMPEG_PATH, ffmpegArgs, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true });
+
+            let stderrLog = '';
+            proc.stderr.on('data', (chunk) => {
+              const text = chunk.toString();
+              stderrLog = (stderrLog + text).slice(-4000);
+              const timeMatch = text.match(/time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)/);
+              const speedMatch = text.match(/speed=\s*([\d.]+)x/);
+              if (timeMatch && mainWindow && !mainWindow.isDestroyed()) {
+                const [, hh, mm, ss] = timeMatch;
+                const encodedSec = Number(hh) * 3600 + Number(mm) * 60 + Number(ss);
+                mainWindow.webContents.send('ffmpeg:progress', {
+                  sessionId,
+                  encodedSec,
+                  speed: speedMatch ? speedMatch.at(1) : null
+                });
+              }
+            });
+
+            let exitPromiseResolve, exitPromiseReject;
+            const exitPromise = new Promise((resolve, reject) => {
+              exitPromiseResolve = resolve;
+              exitPromiseReject = reject;
+            });
+
+            proc.on('error', (err) => exitPromiseReject(err));
+            proc.on('close', (code) => {
+              try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch (_) {}
+              activeSessions.delete(sessionId);
+              if (code === 0) {
+                let sizeBytes = 0;
+                try { sizeBytes = fs.statSync(outputPath).size; } catch (_) {}
+                exitPromiseResolve({ outputPath, sizeBytes, engineLabel: encSpec.label });
+              } else {
+                exitPromiseReject(new Error(`FFmpeg ออกจากทำงานด้วยรหัส ${code}\n${stderrLog.slice(-600)}`));
+              }
+            });
+
+            activeSessions.set(sessionId, { proc, tempDir, exitPromise, isStaticLoop: Boolean(isStaticLoop), engineLabel: encSpec.label, outputPath });
+            return { sessionId, engineLabel: encSpec.label };
+          });
+
+          ipcMain.handle('ffmpeg:write-frame', async (_event, { sessionId, rgbaBuffer }) => {
+            const sess = activeSessions.get(sessionId);
+            if (!sess || !sess.proc || !sess.proc.stdin || sess.proc.stdin.destroyed) {
+              throw new Error('FFmpeg session ปิดไปแล้ว');
+            }
+            const buf = Buffer.from(rgbaBuffer);
+            const canContinue = sess.proc.stdin.write(buf);
+            if (!canContinue) {
+              await new Promise((resolve, reject) => {
+                const onDrain = () => { sess.proc.stdin.removeListener('error', onErr); resolve(); };
+                const onErr = (e) => { sess.proc.stdin.removeListener('drain', onDrain); reject(e); };
+                sess.proc.stdin.once('drain', onDrain);
+                sess.proc.stdin.once('error', onErr);
+              });
+            }
+            return true;
+          });
+
+          ipcMain.handle('ffmpeg:finish-video', async (_event, { sessionId }) => {
+            const sess = activeSessions.get(sessionId);
+            if (!sess) throw new Error('ไม่พบเซสชันการเรนเดอร์');
+            if (!sess.isStaticLoop && sess.proc.stdin && !sess.proc.stdin.destroyed) {
+              sess.proc.stdin.end();
+            }
+            return await sess.exitPromise;
+          });
+
+          ipcMain.handle('ffmpeg:cancel', async (_event, { sessionId }) => {
+            const sess = activeSessions.get(sessionId);
+            if (!sess) return false;
+            activeSessions.delete(sessionId);
+            try { sess.proc.kill('SIGKILL'); } catch (_) {}
+            try { if (sess.tempDir) fs.rmSync(sess.tempDir, { recursive: true, force: true }); } catch (_) {}
+            try { if (sess.outputPath && fs.existsSync(sess.outputPath)) fs.unlinkSync(sess.outputPath); } catch (_) {}
+            return true;
+          });
+
+          ipcMain.handle('ffmpeg:extract-audio', async (_event, opts) => {
+            const { inputPath, outputPath, format, kbps, isTrim, startSec, endSec, speed } = opts;
+            if (!inputPath || !fs.existsSync(inputPath)) throw new Error('ไม่พบไฟล์ต้นฉบับบนเครื่อง');
+
+            const args = ['-y', '-hide_banner'];
+            if (isTrim && Number.isFinite(startSec) && startSec > 0) args.push('-ss', Number(startSec).toFixed(3));
+            if (isTrim && Number.isFinite(endSec) && endSec > (startSec || 0)) args.push('-to', Number(endSec).toFixed(3));
+            args.push('-i', inputPath, '-vn');
+
+            const spd = Number(speed) || 1;
+            if (Math.abs(spd - 1) > 0.005) {
+              const chain = [];
+              let rem = spd;
+              while (rem < 0.5) { chain.push('atempo=0.5'); rem /= 0.5; }
+              while (rem > 2.0) { chain.push('atempo=2.0'); rem /= 2.0; }
+              chain.push(`atempo=${rem.toFixed(4)}`);
+              args.push('-filter:a', chain.join(','));
+            }
+
+            if (format === 'wav') args.push('-c:a', 'pcm_s16le', '-ar', '48000');
+            else args.push('-c:a', 'libmp3lame', '-b:a', `${Number(kbps) || 320}k`, '-ar', '44100');
+            args.push(outputPath);
+
+            await new Promise((resolve, reject) => {
+              const proc = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+              let errLog = '';
+              proc.stderr.on('data', (d) => { errLog = (errLog + d.toString()).slice(-2000); });
+              proc.on('error', reject);
+              proc.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`FFmpeg แยกเสียงล้มเหลว (${code}): ${errLog}`))));
+            });
+
+            const payload = fs.readFileSync(outputPath);
+            return { outputPath, sizeBytes: payload.byteLength, fileBuffer: payload };
+          });
+          '''.strip('\n')
+
+          preload_js = r'''
+          const { contextBridge, ipcRenderer, webUtils } = require('electron');
+
+          contextBridge.exposeInMainWorld('electronFFmpeg', {
+            isElectron: true,
+            detectGpu: () => ipcRenderer.invoke('ffmpeg:detect-gpu'),
+            chooseSavePath: (defaultName, ext) => ipcRenderer.invoke('dialog:save-file', { defaultName, ext }),
+            showItemInFolder: (filePath) => ipcRenderer.invoke('shell:show-item', filePath),
+            startVideoEncode: (opts) => ipcRenderer.invoke('ffmpeg:start-video', opts),
+            writeVideoFrame: (sessionId, rgbaBuffer) => ipcRenderer.invoke('ffmpeg:write-frame', { sessionId, rgbaBuffer }),
+            finishVideoEncode: (sessionId) => ipcRenderer.invoke('ffmpeg:finish-video', { sessionId }),
+            cancelEncode: (sessionId) => ipcRenderer.invoke('ffmpeg:cancel', { sessionId }),
+            extractAudioNative: (opts) => ipcRenderer.invoke('ffmpeg:extract-audio', opts),
+            getPathForFile: (file) => {
+              try {
+                if (webUtils && typeof webUtils.getPathForFile === 'function') return webUtils.getPathForFile(file);
+                return file && file.path ? file.path : '';
+              } catch (_) {
+                return '';
+              }
+            },
+            onProgress: (callback) => {
+              const handler = (_event, data) => callback(data);
+              ipcRenderer.on('ffmpeg:progress', handler);
+              return () => ipcRenderer.removeListener('ffmpeg:progress', handler);
+            }
+          });
+          '''.strip('\n')
+
+          import textwrap
+          with open('main.js', 'w', encoding='utf-8') as f:
+              f.write(textwrap.dedent(main_js))
+          with open('preload.js', 'w', encoding='utf-8') as f:
+              f.write(textwrap.dedent(preload_js))
+
+          # Step D: Patch index.html -> src/index.html
+          html_files = [f for f in os.listdir('.') if f.lower().endswith(('.html', '.htm'))]
+          if not html_files:
+              raise FileNotFoundError('ไม่พบไฟล์ index.html ใน Repository! กรุณาอัปโหลดไฟล์ index.html ก่อนครับ')
+          src_html_name = 'index.html' if 'index.html' in html_files else next(iter(html_files))
+
+          with open(src_html_name, 'r', encoding='utf-8') as f:
+              html = f.read().replace('\r\n', '\n')
+
+          def smart_replace(text, old_block, new_block, label):
+              ob = textwrap.dedent(old_block).strip('\n')
+              nb = textwrap.dedent(new_block).strip('\n')
+              if ob in text:
+                  return text.replace(ob, nb, 1)
+              pattern = r'\s+'.join(re.escape(ln.strip()) for ln in ob.splitlines() if ln.strip())
+              m = re.search(pattern, text)
+              if not m:
+                  raise RuntimeError(f'ไม่พบจุดเชื่อมต่อโค้ด: {label}')
+              return text[:m.start()] + nb + text[m.end():]
+
+          html = html.replace(
+              '<title>Youtube Video Maker</title>',
+              '<title>BANECRAFT Video Editor</title>\n  <link rel="icon" type="image/png" href="../assets/logo-header.png">',
+              1
+          )
+
+          old_brand = r'''
+          <div class="brand-group">
+            <div class="brand-icon" aria-hidden="true">
+              <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+                <polygon points="10 9 15 12 10 15 10 9" fill="currentColor"></polygon>
+              </svg>
+            </div>
+            <div>
+              <h1 class="app-title">Youtube Video Maker</h1>
+              <p class="app-subtitle">รวมไฟล์เพลงและภาพปกเป็นไฟล์วิดีโอสำหรับอัปโหลดขึ้น YouTube <span style="display:inline-block; background:var(--brand-soft); color:var(--brand); font-size:0.72rem; font-weight:700; padding:2px 6px; border-radius:4px; margin-left:6px;">v3.2</span></p>
+            </div>
+          </div>
+          '''
+
+          new_brand = r'''
+          <div class="brand-group">
+            <div class="brand-icon" style="width: 48px; height: 48px; background: transparent; padding: 0; border-radius: 50%; overflow: hidden; box-shadow: 0 0 14px rgba(245, 158, 11, 0.35);">
+              <img src="../assets/logo-header.png" alt="BANECRAFT Logo" style="width: 100%; height: 100%; object-fit: contain; display: block;">
+            </div>
+            <div>
+              <h1 class="app-title">BANECRAFT Video Editor</h1>
+              <p class="app-subtitle">สตูดิโอสร้างวิดีโอเพลง มาสเตอร์เสียง และซับไตเติลด้วยการ์ดจอ <span style="display:inline-block; background:var(--brand-soft); color:var(--brand); font-size:0.72rem; font-weight:700; padding:2px 6px; border-radius:4px; margin-left:6px;">v3.3 Portable GPU</span> <span id="gpuStatusBadge" style="display:inline-block; background:rgba(16,185,129,0.14); color:#34d399; border:1px solid rgba(16,185,129,0.35); font-size:0.72rem; font-weight:700; padding:2px 8px; border-radius:999px; margin-left:4px;">กำลังตรวจสอบการ์ดจอ...</span></p>
+            </div>
+          </div>
+          '''
+
+          old_filename = r'''
+          <div class="field-group">
+            <label class="field-label" for="filenameInput">ชื่อไฟล์วิดีโอขาออก</label>
+          '''
+
+          new_filename = r'''
+          <div class="field-group" id="gpuEncoderFieldGroup">
+            <label class="field-label" for="gpuEncoderSelect">การ์ดจอเข้ารหัส FFmpeg (Hardware Acceleration)</label>
+            <select id="gpuEncoderSelect" class="select-input">
+              <option value="auto" selected>อัตโนมัติ — เลือกการ์ดจอที่เร็วที่สุดในเครื่อง (Auto GPU)</option>
+              <option value="nvenc">NVIDIA GeForce / RTX — NVENC H.264 (h264_nvenc)</option>
+              <option value="nvenc-hevc">NVIDIA GeForce / RTX — NVENC HEVC / H.265 (hevc_nvenc)</option>
+              <option value="amf">AMD Radeon — AMF Hardware H.264 (h264_amf)</option>
+              <option value="qsv">Intel Arc / Iris / UHD — QuickSync H.264 (h264_qsv)</option>
+              <option value="mf">Windows DirectX12 Hardware Encoder (h264_mf)</option>
+              <option value="cpu">CPU Software — Multi-Thread x264 (libx264 สำรอง)</option>
+              <option value="webcodecs">Browser WebCodecs (โหมดเว็บดั้งเดิม)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="filenameInput">ชื่อไฟล์วิดีโอขาออก</label>
+          '''
+
+          old_dl = r'''
+          <a id="downloadLink" class="btn btn-download" href="#" download="video.mp4">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span id="downloadBtnText">บันทึกไฟล์ .mp4</span>
+          </a>
+          '''
+
+          new_dl = r'''
+          <div class="result-actions">
+            <button type="button" id="openOutputFolderBtn" class="btn btn-secondary hidden" style="padding: 12px 16px; font-size: 0.875rem;">
+              📂 เปิดโฟลเดอร์ไฟล์
+            </button>
+            <a id="downloadLink" class="btn btn-download" href="#" download="video.mp4">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="7 10 12 15 17 10"></polyline>
+                <line x1="12" y1="15" x2="12" y2="3"></line>
+              </svg>
+              <span id="downloadBtnText">บันทึกไฟล์ .mp4</span>
+            </a>
+          </div>
+          '''
+
+          old_conv = r'''
+          // Convert Action
+          convertBtn.addEventListener('click', async () => {
+          '''
+
+          new_conv = r'''
+          const gpuEncoderSelect = document.getElementById('gpuEncoderSelect');
+          const gpuStatusBadge = document.getElementById('gpuStatusBadge');
+          const openOutputFolderBtn = document.getElementById('openOutputFolderBtn');
+          let lastSavedNativePath = null;
+
+          if (openOutputFolderBtn) {
+            openOutputFolderBtn.addEventListener('click', () => {
+              if (lastSavedNativePath && window.electronFFmpeg) {
+                window.electronFFmpeg.showItemInFolder(lastSavedNativePath);
+              }
+            });
+          }
+
+          (async function initDesktopGpuStatus() {
+            if (!window.electronFFmpeg || !window.electronFFmpeg.isElectron) {
+              if (gpuStatusBadge) {
+                gpuStatusBadge.textContent = 'Web Mode';
+                gpuStatusBadge.style.color = '#fbbf24';
+              }
+              if (gpuEncoderSelect) gpuEncoderSelect.value = 'webcodecs';
+              return;
+            }
+            try {
+              const info = await window.electronFFmpeg.detectGpu();
+              if (!info || !info.available) {
+                if (gpuStatusBadge) {
+                  gpuStatusBadge.textContent = 'ไม่พบ FFmpeg';
+                  gpuStatusBadge.style.color = '#f87171';
+                }
+                return;
+              }
+              const activeGpus = [];
+              if (info.nvencWorking) activeGpus.push('NVIDIA NVENC');
+              if (info.amfWorking) activeGpus.push('AMD AMF');
+              if (info.qsvWorking) activeGpus.push('Intel QSV');
+              const modeSuffix = info.isPortable ? ' • Portable Sync' : '';
+              if (gpuStatusBadge) {
+                gpuStatusBadge.textContent = activeGpus.length
+                  ? `⚡ GPU: ${activeGpus.join(' / ')}${modeSuffix}`
+                  : `⚡ FFmpeg Direct Pipe${modeSuffix}`;
+              }
+            } catch (_) {}
+          })();
+
+          async function encodeWithDesktopFFmpeg(renderCanvas, sourceAudioBuffer, width, height) {
+            if (!window.electronFFmpeg || !window.electronFFmpeg.isElectron) return null;
+            const selectedGpu = gpuEncoderSelect ? gpuEncoderSelect.value : 'auto';
+            if (selectedGpu === 'webcodecs') return null;
+
+            const baseName = filenameInput.value.trim() || 'banecraft-video';
+            const savePath = await window.electronFFmpeg.chooseSavePath(`${baseName}.mp4`, 'mp4');
+            if (!savePath) throw new Error('CANCELLED');
+
+            const dynamicMode = hasActiveEffectsOrSubs();
+            const fpsVal = fpsSelect ? fpsSelect.value : '30';
+            const fps = fpsVal === 'auto' ? (dynamicMode ? 30 : 24) : (Number(fpsVal) || 30);
+            const videoBitrate = resolveTargetVideoBitrate(width, height, fps, dynamicMode);
+            const totalDurationSec = sourceAudioBuffer.duration;
+
+            setProgress(3, 'กำลังส่งแทร็กเสียง Mastering เข้า FFmpeg...', 'สร้างสตรีม WAV PCM 16-bit');
+            const wavBlob = buildPlayableWavBlobSync(sourceAudioBuffer);
+            const audioWavBuffer = await wavBlob.arrayBuffer();
+
+            const isPureStatic = !dynamicMode;
+            let staticFramePng = null;
+            if (isPureStatic) {
+              renderCompositeFrame(renderCanvas, 0, totalDurationSec, sourceAudioBuffer, 0, false);
+              const pngBlob = await new Promise((r) => renderCanvas.toBlob(r, 'image/png'));
+              staticFramePng = await pngBlob.arrayBuffer();
+            }
+
+            let currentSessionId = null;
+            const unsubscribeProgress = window.electronFFmpeg.onProgress((data) => {
+              if (!currentSessionId || data.sessionId !== currentSessionId) return;
+              if (isPureStatic) {
+                const pct = Math.min(98, 8 + (data.encodedSec / Math.max(0.1, totalDurationSec)) * 90);
+                const spdTxt = data.speed ? ` • ความเร็วการ์ดจอ ${data.speed}×` : '';
+                setProgress(pct, 'กำลังเข้ารหัสด้วยการ์ดจอบน FFmpeg โดยตรง...', `${formatDuration(data.encodedSec)} / ${formatDuration(totalDurationSec)}${spdTxt}`);
+              }
+            });
+
+            try {
+              const startInfo = await window.electronFFmpeg.startVideoEncode({
+                width, height, fps,
+                bitrate: videoBitrate,
+                durationSec: totalDurationSec,
+                gpuEncoder: selectedGpu,
+                isStaticLoop: isPureStatic,
+                staticFramePng,
+                audioWavBuffer,
+                outputPath: savePath
+              });
+
+              currentSessionId = startInfo.sessionId;
+              activeAbortCleanup = () => {
+                if (currentSessionId) window.electronFFmpeg.cancelEncode(currentSessionId);
+              };
+
+              if (!isPureStatic) {
+                const drawTarget = renderCanvas;
+                drawTarget.width = width;
+                drawTarget.height = height;
+                const ctx = drawTarget.getContext('2d', { alpha: false, willReadFrequently: true });
+
+                const activeVid = isActiveVisualVideo() ? getActiveVisual() : null;
+                if (activeVid && !activeVid.paused) activeVid.pause();
+
+                const totalVideoFrames = Math.max(1, Math.ceil(totalDurationSec * fps));
+                const renderStartMs = performance.now();
+                let lastUiMs = renderStartMs;
+
+                for (let i = 0; i < totalVideoFrames; i++) {
+                  if (cancelRequested) throw new Error('CANCELLED');
+                  const frameTimeSec = i / fps;
+                  if (activeVid) await seekCoverVideoTo(activeVid, frameTimeSec);
+                  renderCompositeFrame(drawTarget, frameTimeSec, totalDurationSec, sourceAudioBuffer, frameTimeSec, false);
+
+                  const imgData = ctx.getImageData(0, 0, width, height);
+                  await window.electronFFmpeg.writeVideoFrame(currentSessionId, imgData.data.buffer);
+
+                  const nowMs = performance.now();
+                  if (nowMs - lastUiMs >= 75 || i === totalVideoFrames - 1) {
+                    lastUiMs = nowMs;
+                    const doneSec = (i + 1) / fps;
+                    const wallSec = Math.max(0.05, (nowMs - renderStartMs) / 1000);
+                    const speedRatio = (doneSec / wallSec).toFixed(1);
+                    const pct = 5 + ((i + 1) / totalVideoFrames) * 90;
+                    setProgress(
+                      pct,
+                      `กำลังส่งเฟรมเข้า FFmpeg (${startInfo.engineLabel})...`,
+                      `เฟรม ${i + 1}/${totalVideoFrames} (${formatDuration(doneSec)}/${formatDuration(totalDurationSec)}) • ความเร็ว ${speedRatio}×`
+                    );
+                  }
+                }
+              }
+
+              setProgress(97, 'กำลังรวมสตรีม MP4 FastStart บนดิสก์...', startInfo.engineLabel);
+              const fin = await window.electronFFmpeg.finishVideoEncode(currentSessionId);
+              activeAbortCleanup = null;
+
+              const mbpsStr = Number((videoBitrate / 1000000).toFixed(1));
+              return {
+                nativePath: fin.outputPath,
+                sizeBytes: fin.sizeBytes,
+                ext: 'mp4',
+                engineLabel: `${fin.engineLabel} • ${fps} fps • ${mbpsStr} Mbps`
+              };
+            } finally {
+              unsubscribeProgress();
+            }
+          }
+
+          // Convert Action
+          convertBtn.addEventListener('click', async () => {
+          '''
+
+          old_enc = r'''
+          let result = null;
+          try {
+            result = await encodeWithWebCodecs(renderCanvas, targetAudioBuffer, width, height);
+          } catch (wcErr) {
+            if (wcErr && wcErr.message === 'CANCELLED') throw wcErr;
+            result = null;
+          }
+
+          if (!result) {
+            result = await encodeWithMediaRecorder(renderCanvas, targetAudioBuffer, width, height);
+          }
+
+          setProgress(100, 'สร้างไฟล์วิดีโอสำเร็จ!', 'เรียบร้อย');
+
+          if (outputVideoUrl) URL.revokeObjectURL(outputVideoUrl);
+          outputVideoUrl = URL.createObjectURL(result.blob);
+          outputExtension = result.ext;
+          extBadge.textContent = '.' + outputExtension;
+
+          const baseName = filenameInput.value.trim() || 'youtube-video';
+          const finalFilename = `${baseName}.${outputExtension}`;
+          const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+
+          outputVideo.src = outputVideoUrl;
+          downloadLink.href = outputVideoUrl;
+          downloadLink.setAttribute('download', finalFilename);
+          downloadBtnText.textContent = `บันทึกไฟล์ .${outputExtension}`;
+
+          resultTitle.textContent = `พร้อมใช้งาน: ${finalFilename}`;
+          resultMeta.textContent = `${width} × ${height} (${result.engineLabel}) • ความยาว ${formatDuration(targetAudioBuffer.duration)} • ขนาดไฟล์ ${formatBytes(result.blob.size)} • ใช้เวลาแปลง ${elapsedSec} วินาที`;
+          '''
+
+          new_enc = r'''
+          let result = null;
+          if (window.electronFFmpeg && window.electronFFmpeg.isElectron && (!gpuEncoderSelect || gpuEncoderSelect.value !== 'webcodecs')) {
+            result = await encodeWithDesktopFFmpeg(renderCanvas, targetAudioBuffer, width, height);
+          }
+
+          if (!result) {
+            try {
+              result = await encodeWithWebCodecs(renderCanvas, targetAudioBuffer, width, height);
+            } catch (wcErr) {
+              if (wcErr && wcErr.message === 'CANCELLED') throw wcErr;
+              result = null;
+            }
+          }
+
+          if (!result) {
+            result = await encodeWithMediaRecorder(renderCanvas, targetAudioBuffer, width, height);
+          }
+
+          setProgress(100, 'สร้างไฟล์วิดีโอสำเร็จ!', 'เรียบร้อย');
+
+          outputExtension = result.ext;
+          extBadge.textContent = '.' + outputExtension;
+          const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+
+          if (result.nativePath) {
+            lastSavedNativePath = result.nativePath;
+            const fileUrl = 'file:///' + result.nativePath.replace(/\\/g, '/');
+            outputVideo.src = fileUrl;
+            downloadLink.href = fileUrl;
+            const savedName = result.nativePath.split(/[\\/]/).pop();
+            downloadLink.setAttribute('download', savedName);
+            downloadBtnText.textContent = 'บันทึกซ้ำ / สำเนา';
+            if (openOutputFolderBtn) openOutputFolderBtn.classList.remove('hidden');
+
+            resultTitle.textContent = `บันทึกไฟล์ลงเครื่องสำเร็จ: ${savedName}`;
+            resultMeta.textContent = `${width} × ${height} (${result.engineLabel}) • ความยาว ${formatDuration(targetAudioBuffer.duration)} • ขนาดไฟล์ ${formatBytes(result.sizeBytes)} • ใช้เวลาเรนเดอร์ ${elapsedSec} วินาที`;
+          } else {
+            lastSavedNativePath = null;
+            if (openOutputFolderBtn) openOutputFolderBtn.classList.add('hidden');
+            if (outputVideoUrl) URL.revokeObjectURL(outputVideoUrl);
+            outputVideoUrl = URL.createObjectURL(result.blob);
+
+            const baseName = filenameInput.value.trim() || 'banecraft-video';
+            const finalFilename = `${baseName}.${outputExtension}`;
+
+            outputVideo.src = outputVideoUrl;
+            downloadLink.href = outputVideoUrl;
+            downloadLink.setAttribute('download', finalFilename);
+            downloadBtnText.textContent = `บันทึกไฟล์ .${outputExtension}`;
+
+            resultTitle.textContent = `พร้อมใช้งาน: ${finalFilename}`;
+            resultMeta.textContent = `${width} × ${height} (${result.engineLabel}) • ความยาว ${formatDuration(targetAudioBuffer.duration)} • ขนาดไฟล์ ${formatBytes(result.blob.size)} • ใช้เวลาแปลง ${elapsedSec} วินาที`;
+          }
+          '''
+
+          old_ext_h = r'''
+          async function handleExtVideoFile(file) {
+            if (!file) return;
+          '''
+
+          new_ext_h = r'''
+          let extSourceFileRef = null;
+          async function handleExtVideoFile(file) {
+            if (!file) return;
+            extSourceFileRef = file;
+          '''
+
+          old_ext_c = r'''
+          const targetBuffer = await timeStretchAudioBuffer(slicedBuffer, appliedSpeed);
+          const encStartPct = Math.abs(appliedSpeed - 1) > 0.005 ? 30 : undefined;
+
+          let result = null;
+          if (spec.format === 'mp3') {
+            result = await encodeBufferToMp3(targetBuffer, spec.kbps, encStartPct);
+          }
+          if (!result) {
+            result = await encodeBufferToWav(targetBuffer, encStartPct);
+          }
+          '''
+
+          new_ext_c = r'''
+          let result = null;
+          let targetBuffer = null;
+          const nativeSrcPath = (window.electronFFmpeg && extSourceFileRef)
+            ? window.electronFFmpeg.getPathForFile(extSourceFileRef)
+            : '';
+
+          if (window.electronFFmpeg && window.electronFFmpeg.isElectron && nativeSrcPath) {
+            const baseOutName = extFilenameInput.value.trim() || 'extracted-audio';
+            const saveAudioPath = await window.electronFFmpeg.chooseSavePath(`${baseOutName}.${spec.ext}`, spec.ext);
+            if (!saveAudioPath) throw new Error('CANCELLED');
+
+            setExtProgress(25, `กำลังแยกเสียงด้วย FFmpeg โดยตรง (${spec.ext.toUpperCase()})...`, 'ความเร็วสูงสุดระดับ Native C');
+            const ffRes = await window.electronFFmpeg.extractAudioNative({
+              inputPath: nativeSrcPath,
+              outputPath: saveAudioPath,
+              format: spec.format,
+              kbps: spec.kbps,
+              isTrim: extIsTrimMode,
+              startSec: extTrimStartSec,
+              endSec: extTrimEndSec,
+              speed: appliedSpeed
+            });
+            const mime = spec.ext === 'wav' ? 'audio/wav' : 'audio/mpeg';
+            const nativeBlob = new Blob([ffRes.fileBuffer], { type: mime });
+            targetBuffer = await timeStretchAudioBuffer(slicedBuffer, appliedSpeed);
+            result = {
+              blob: nativeBlob,
+              ext: spec.ext,
+              nativePath: ffRes.outputPath,
+              formatDesc: spec.ext === 'wav' ? 'FFmpeg WAV 16-bit PCM • 48.0 kHz' : `FFmpeg MP3 ${spec.kbps} kbps • 44.1 kHz`
+            };
+          } else {
+            targetBuffer = await timeStretchAudioBuffer(slicedBuffer, appliedSpeed);
+            const encStartPct = Math.abs(appliedSpeed - 1) > 0.005 ? 30 : undefined;
+            if (spec.format === 'mp3') {
+              result = await encodeBufferToMp3(targetBuffer, spec.kbps, encStartPct);
+            }
+            if (!result) {
+              result = await encodeBufferToWav(targetBuffer, encStartPct);
+            }
+          }
+          '''
+
+          html = smart_replace(html, old_brand, new_brand, 'BRAND')
+          html = smart_replace(html, old_filename, new_filename, 'GPU_SELECT')
+          html = smart_replace(html, old_dl, new_dl, 'DOWNLOAD_BAR')
+          html = smart_replace(html, old_conv, new_conv, 'FFMPEG_ENGINE')
+          html = smart_replace(html, old_enc, new_enc, 'ENCODE_CALL')
+          html = smart_replace(html, old_ext_h, new_ext_h, 'EXT_HANDLE')
+          html = smart_replace(html, old_ext_c, new_ext_c, 'EXT_CONVERT')
+
+          with open('src/index.html', 'w', encoding='utf-8') as f:
+              f.write(html)
+          print('Project preparation completed successfully!')
+
+      - name: Install Electron & FFmpeg-Static
+        run: npm install
+
+      - name: Package Single-File Portable EXE
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npx electron-builder --win portable --x64
+
+      - name: Upload Ready-to-Use Portable EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: BANECRAFT-Video-Editor-Portable
+          path: dist/*.exe
+          if-no-files-found: error
